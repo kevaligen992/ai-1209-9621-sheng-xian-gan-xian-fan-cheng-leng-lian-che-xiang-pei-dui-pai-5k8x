@@ -1,0 +1,14 @@
+{
+  "service_name": "freshline_backhaul_sort",
+  "default_batch_size": 16,
+  "variance_floor": 1e-6,
+  "logit_clamp": 40.0,
+  "prior_strength": 12.0,
+  "learning_rate": 0.08,
+  "grad_clip_norm": 2.5,
+  "l2_decay": 0.01,
+  "spoilage_excursion_limit_c": 4.5,
+  "hub_mad_z_cap": 3.5,
+  "missing_sentinel": -999.0,
+  "parity_abs_tolerance": 1e-12
+}

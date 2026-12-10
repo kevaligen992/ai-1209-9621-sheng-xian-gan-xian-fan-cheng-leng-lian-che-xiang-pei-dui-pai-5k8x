@@ -1,0 +1,13 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freshline-backhaul-sort"
+version = "0.1.0"
+description = "Fresh cold-chain trunk backhaul reefer pairing & cold-lane prior calibration engine"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+freshline-sort = "freshline_backhaul_sort.cli:main"
