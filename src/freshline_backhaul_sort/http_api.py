@@ -14,6 +14,11 @@ from .dispatch_wal_ledger.contracts import (
     OptimisticLockConflict,
 )
 from .hub_reefer_feed.contracts import FeedFenceError
+from .load_outlier_quarantine.contracts import (
+    QuarantineIdempotencyConflict,
+    QuarantineLockConflict,
+    QuarantineStateError,
+)
 from .spoilage_bias_gate.contracts import StaleCalibrationFenceError
 
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
@@ -23,6 +28,8 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/sort-rank", "summary": "Sort backhaul pairs and commit prior update"},
     {"method": "POST", "path": "/api/v1/coldlane/rollback", "summary": "Roll back calibration version"},
     {"method": "POST", "path": "/api/v1/parity/verify", "summary": "Verify cross-mode numerical parity"},
+    {"method": "GET", "path": "/api/v1/quarantine/status", "summary": "Inspect outlier quarantine ledger and reconciliation state"},
+    {"method": "POST", "path": "/api/v1/quarantine/release", "summary": "Release or reject a quarantined slot with supplemental evidence"},
 )
 
 
@@ -58,6 +65,9 @@ class ApiDispatchRouter:
 
         if upper_method == "GET" and path == "/api/v1/ledger/status":
             return HTTPStatus.OK, self.coordinator.status()
+
+        if upper_method == "GET" and path == "/api/v1/quarantine/status":
+            return HTTPStatus.OK, self.coordinator.quarantine.status_summary().to_dict()
 
         if upper_method == "POST":
             try:
@@ -124,10 +134,35 @@ class ApiDispatchRouter:
                 )
                 return HTTPStatus.OK, report
 
+            if path == "/api/v1/quarantine/release":
+                pair_key = str(payload.get("pair_key", "")).strip()
+                idem_key = str(payload.get("idempotency_key", "")).strip()
+                if not pair_key or not idem_key:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "error": "missing_fields",
+                        "detail": "pair_key and idempotency_key are required",
+                    }
+                evidence = payload.get("evidence")
+                if not isinstance(evidence, dict):
+                    return HTTPStatus.BAD_REQUEST, {
+                        "error": "missing_evidence",
+                        "detail": "evidence object required for supplemental verification",
+                    }
+                lock_rev = payload.get("expected_lock_rev")
+                outcome = self.coordinator.release_quarantine(
+                    pair_key=pair_key,
+                    evidence=evidence,
+                    idempotency_key=idem_key,
+                    expected_lock_rev=int(lock_rev) if lock_rev is not None else None,
+                    release=bool(payload.get("release", True)),
+                    reason_code=str(payload["reason_code"]) if "reason_code" in payload else None,
+                )
+                return HTTPStatus.OK, outcome
+
             return HTTPStatus.NOT_FOUND, {"error": "not_found", "path": path, "method": "POST"}
-        except (OptimisticLockConflict, IdempotencyConflictError) as exc:
+        except (OptimisticLockConflict, IdempotencyConflictError, QuarantineLockConflict, QuarantineIdempotencyConflict) as exc:
             return HTTPStatus.CONFLICT, {"error": "ledger_conflict", "detail": str(exc)}
-        except (StaleCalibrationFenceError, FeedFenceError, ValueError, KeyError, TypeError) as exc:
+        except (StaleCalibrationFenceError, FeedFenceError, QuarantineStateError, ValueError, KeyError, TypeError) as exc:
             return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "validation_rejected", "detail": str(exc)}
 
 

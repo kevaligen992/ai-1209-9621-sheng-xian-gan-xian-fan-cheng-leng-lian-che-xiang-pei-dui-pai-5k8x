@@ -25,6 +25,15 @@ from .hub_reefer_feed.contracts import DispatchWindowSpec, FeedFenceError, Reefe
 from .hub_reefer_feed.service import ingest_hub_candidates, record_from_mapping, slice_batches
 from .lane_parity_probe.contracts import FaultReplayOutcome
 from .lane_parity_probe.service import generate_synthetic_candidates, verify_cross_mode_parity
+from .load_outlier_quarantine import (
+    STATE_CLEARED,
+    STATE_QUARANTINED,
+    STATE_REJECTED,
+    STATE_RELEASED,
+    LoadOutlierQuarantineLedger,
+    OutlierPolicy,
+)
+from .load_outlier_quarantine.service import triage_records
 from .spoilage_bias_gate.contracts import HubDampingPolicy, SpoilageTelemetry, StaleCalibrationFenceError
 from .spoilage_bias_gate.service import (
     assert_active_calibration_fence,
@@ -32,23 +41,65 @@ from .spoilage_bias_gate.service import (
     evaluate_spoilage_gate,
 )
 
+# Records whose quarantine state makes them ineligible for the dispatch list.
+_BLOCKED_STATES = frozenset({STATE_QUARANTINED, STATE_REJECTED})
+# Supplement-evidence states that make a previously quarantined slot dispatchable.
+_DISPATCHABLE_STATES = frozenset({STATE_CLEARED, STATE_RELEASED})
+
 
 class BackhaulSortCoordinator:
-    """Orchestrates M1..M7 stages against a durable SQLite WAL ledger."""
+    """Orchestrates M1..M8 stages against durable SQLite WAL and quarantine ledgers."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        quarantine_db_path: str | Path | None = None,
+    ) -> None:
         self.ledger = DispatchWalLedger(db_path=db_path)
+        quarantine_target = quarantine_db_path if quarantine_db_path is not None else db_path
+        self.quarantine = LoadOutlierQuarantineLedger(db_path=quarantine_target)
 
     def close(self) -> None:
+        self.quarantine.close()
         self.ledger.close()
 
     def status(self) -> dict[str, Any]:
-        return self.ledger.status_summary().to_dict()
+        base = self.ledger.status_summary().to_dict()
+        base["quarantine"] = self.quarantine.status_summary().to_dict()
+        return base
 
     def rollback(self, target_version_id: int, expected_lock_rev: int, reason: str = "operator_rollback") -> dict[str, Any]:
         return self.ledger.rollback_to_version(
             target_version_id=target_version_id, expected_lock_rev=expected_lock_rev, reason=reason
         ).to_dict()
+
+    def release_quarantine(
+        self,
+        pair_key: str,
+        evidence: Mapping[str, Any],
+        idempotency_key: str,
+        expected_lock_rev: int | None = None,
+        release: bool = True,
+        reason_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply supplemental evidence to a quarantined slot exactly once."""
+        if release:
+            outcome = self.quarantine.release_with_evidence(
+                pair_key=pair_key,
+                evidence=dict(evidence),
+                idempotency_key=idempotency_key,
+                expected_lock_rev=expected_lock_rev,
+                reason_code=reason_code or "supplemental_evidence_confirmed",
+            )
+        else:
+            outcome = self.quarantine.reject_with_evidence(
+                pair_key=pair_key,
+                evidence=dict(evidence),
+                idempotency_key=idempotency_key,
+                expected_lock_rev=expected_lock_rev,
+                reason_code=reason_code or "supplemental_evidence_rejected",
+            )
+        return outcome.to_dict()
 
     def sort_and_calibrate(
         self,
@@ -66,11 +117,32 @@ class BackhaulSortCoordinator:
         score_weights: PairingScoreWeights | None = None,
         prior_config: PriorStepConfig | None = None,
         damping_policy: HubDampingPolicy | None = None,
+        outlier_policy: OutlierPolicy | None = None,
+        enable_quarantine: bool = True,
     ) -> dict[str, Any]:
         window = DispatchWindowSpec(cutoff_ts=cutoff_ts, reject_future_records=reject_future)
         intake = ingest_hub_candidates(candidates, window)
-        batches = slice_batches(intake.accepted_records, batch_size=max(1, batch_size), prefix="dispatch")
 
+        # M8: robust load/distance outlier triage. Durable quarantine state wins
+        # over a fresh triage verdict so supplemental-evidence releases survive
+        # re-runs and never get silently re-quarantined.
+        triage = triage_records(intake.accepted_records, policy=outlier_policy)
+        if enable_quarantine:
+            self.quarantine.record_triage(triage, idempotency_prefix=f"triage:{idempotency_key}")
+            ledger_states = self.quarantine.snapshot_states()
+            blocked_keys = {
+                r.pair_key()
+                for r in intake.accepted_records
+                if ledger_states.get(r.pair_key()) in _BLOCKED_STATES
+            }
+        else:
+            ledger_states = {}
+            blocked_keys = set()
+        dispatchable_records = tuple(
+            r for r in intake.accepted_records if r.pair_key() not in blocked_keys
+        )
+
+        batches = slice_batches(dispatchable_records, batch_size=max(1, batch_size), prefix="dispatch")
         merged_moments = merge_lane_moments([compute_lane_moments(b.records) for b in batches]) if batches else compute_lane_moments(())
 
         active_state, current_lock_rev, retracted_versions = self.ledger.current_snapshot()
@@ -78,6 +150,7 @@ class BackhaulSortCoordinator:
             "cutoff_ts": cutoff_ts,
             "batch_size": max(1, batch_size),
             "pair_keys": [r.pair_key() for r in intake.accepted_records],
+            "blocked_pair_keys": sorted(blocked_keys),
             "realized_labels": {str(k): float(v) for k, v in sorted((realized_labels or {}).items())},
             "shard_id": shard_id or "",
         }
@@ -104,15 +177,32 @@ class BackhaulSortCoordinator:
                 temp_deviation_c=abs(rec.temp_c - rec.target_temp_c) if rec.slot_mask == 1 else 0.0,
                 excursion_dwell_min=rec.excursion_dwell_min if rec.slot_mask == 1 else 0.0,
             )
-            for rec in intake.accepted_records
+            for rec in dispatchable_records
         ]
         hub_damping, _ = compute_hub_damping_weights(telemetry, policy=damping_policy)
+
+        dispatch_ranking_keys = [p.pair_key for p in reduction.ranked_pairs if p.slot_mask == 1]
+        quarantine_summary = self.quarantine.status_summary().to_dict() if enable_quarantine else None
+        reconciliation = (
+            self.quarantine.reconcile_dispatch_list(dispatch_ranking_keys).to_dict()
+            if enable_quarantine
+            else None
+        )
+        quarantine_block: dict[str, Any] = {
+            "triage": triage.to_dict(),
+            "ledger": quarantine_summary,
+            "reconciliation": reconciliation,
+            "quarantined_pair_keys": sorted(blocked_keys),
+            "dispatchable_pair_keys": list(dispatch_ranking_keys),
+        }
 
         if replayed_commit is not None:
             return {
                 "intake": intake.to_dict(),
                 "moments": merged_moments.to_dict(),
                 "ranking": reduction.to_dict(),
+                "dispatch_list": self._dispatch_list(reduction, ledger_states, triage, enable_quarantine),
+                "quarantine": quarantine_block,
                 "spoilage_gate": {"allowed": True, "reason": "idempotent_replay", "calibration_version": replayed_commit.version_id, "epoch_fence": replayed_commit.epoch_fence, "hub_damping": hub_damping},
                 "commit": replayed_commit.to_dict(),
             }
@@ -156,10 +246,39 @@ class BackhaulSortCoordinator:
             "intake": intake.to_dict(),
             "moments": merged_moments.to_dict(),
             "ranking": reduction.to_dict(),
+            "dispatch_list": self._dispatch_list(reduction, ledger_states, triage, enable_quarantine),
+            "quarantine": quarantine_block,
             "spoilage_gate": gate_decision.to_dict(),
             "prior_receipt": receipt.to_dict(),
             "commit": commit_outcome.to_dict(),
         }
+
+    def _dispatch_list(
+        self,
+        reduction: Any,
+        ledger_states: Mapping[str, str],
+        triage: Any,
+        enable_quarantine: bool,
+    ) -> list[dict[str, Any]]:
+        """Emit the auditable dispatchable list; blocked slots never appear."""
+        triage_state = {d.pair_key: d.state for d in triage.decisions}
+        dispatch_rows: list[dict[str, Any]] = []
+        for pair in reduction.ranked_pairs:
+            if pair.slot_mask != 1:
+                continue
+            if enable_quarantine:
+                state = ledger_states.get(pair.pair_key)
+                if state is None:
+                    state = triage_state.get(pair.pair_key, STATE_CLEARED)
+                if state in _BLOCKED_STATES:
+                    continue
+            else:
+                state = STATE_CLEARED
+            row = pair.to_dict()
+            row["quarantine_state"] = state
+            row["dispatchable"] = state in _DISPATCHABLE_STATES
+            dispatch_rows.append(row)
+        return dispatch_rows
 
     def verify_parity(self, candidates: Sequence[ReeferSlotRecord | Mapping[str, object]], cutoff_ts: int, micro_batch_size: int = 3) -> dict[str, Any]:
         active_state, _, _ = self.ledger.current_snapshot()

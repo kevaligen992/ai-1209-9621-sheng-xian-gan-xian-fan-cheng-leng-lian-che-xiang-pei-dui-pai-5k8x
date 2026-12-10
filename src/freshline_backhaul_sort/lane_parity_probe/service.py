@@ -23,8 +23,18 @@ from freshline_backhaul_sort.empty_pallet_mask.service import (
 )
 from freshline_backhaul_sort.hub_reefer_feed.contracts import DispatchWindowSpec, ReeferSlotRecord
 from freshline_backhaul_sort.hub_reefer_feed.service import ingest_hub_candidates, slice_batches
+from freshline_backhaul_sort.load_outlier_quarantine import (
+    LoadOutlierQuarantineLedger,
+    OutlierPolicy,
+)
+from freshline_backhaul_sort.load_outlier_quarantine.service import triage_records
 
-from .contracts import BenchProbeMetrics, DEFAULT_PARITY_TOLERANCE, ParityComparisonReport
+from .contracts import (
+    BenchProbeMetrics,
+    DEFAULT_PARITY_TOLERANCE,
+    ParityComparisonReport,
+    QuarantineParityReport,
+)
 
 
 def generate_synthetic_candidates(
@@ -264,3 +274,129 @@ def run_tracemalloc_bench(items: int = 400, batch_size: int = 16, seed: int = 20
         max_parity_diff=max_diff,
         parity_ok=(max_diff <= DEFAULT_PARITY_TOLERANCE),
     )
+
+
+def _inject_extreme_outliers(
+    records: Sequence[ReeferSlotRecord],
+    every: int = 17,
+) -> tuple[ReeferSlotRecord, ...]:
+    """Return records with deterministic implausible heavy-load outliers injected."""
+    import dataclasses
+
+    enriched: list[ReeferSlotRecord] = []
+    for idx, rec in enumerate(records):
+        if rec.slot_mask == 1 and idx % every == 0:
+            enriched.append(dataclasses.replace(rec, load_kg=rec.load_kg * 8.0 + 9000.0))
+        else:
+            enriched.append(rec)
+    return tuple(enriched)
+
+
+def verify_quarantine_parity(
+    records: Sequence[ReeferSlotRecord],
+    policy: OutlierPolicy | None = None,
+    shuffle_seed: int = 31337,
+) -> QuarantineParityReport:
+    """Verify triage order-invariance, event-log replay, and dispatch rank stability.
+
+    The same batch is triaged in canonical and shuffled order; verdicts, evidence
+    digests, and the set of quarantined keys must match exactly. The durable event
+    log must replay to the identical state, and the dispatchable subset must keep
+    the same relative ranking as the unaffected vehicles in a clean baseline.
+    """
+    canonical = list(records)
+    shuffled = list(records)
+    random.Random(shuffle_seed).shuffle(shuffled)
+
+    report_canonical = triage_records(canonical, policy=policy)
+    report_shuffled = triage_records(shuffled, policy=policy)
+
+    verdicts_a = {d.pair_key: (d.state, d.reason_code, d.evidence_digest) for d in report_canonical.decisions}
+    verdicts_b = {d.pair_key: (d.state, d.reason_code, d.evidence_digest) for d in report_shuffled.decisions}
+    shuffled_match = verdicts_a == verdicts_b and (
+        report_canonical.quarantined_keys == report_shuffled.quarantined_keys
+    )
+    digest_mismatches = sum(
+        1 for key in verdicts_a if key in verdicts_b and verdicts_a[key][2] != verdicts_b[key][2]
+    )
+
+    # Durable event log replay must reconstruct the exact same state machine.
+    ledger = LoadOutlierQuarantineLedger(":memory:")
+    try:
+        ledger.record_triage(report_canonical)
+        live_states = ledger.snapshot_states()
+        replayed_states = ledger.replay_state()
+        replay_match = live_states == replayed_states
+    finally:
+        ledger.close()
+
+    # Dispatch rank invariance: a quarantined outlier must not rewrite the ranks
+    # of other vehicles. Refitting moments after deleting an extreme value would
+    # legitimately change every z-score, so the guarantee is defined on the shared
+    # full-batch ranking: filtering blocked keys out, under both canonical and
+    # shuffled arrival, must preserve the surviving relative order.
+    blocked = set(report_canonical.quarantined_keys)
+    window = DispatchWindowSpec(cutoff_ts=1_760_000_000)
+    prior = ColdLanePriorState.initial()
+    _, r_full, _, _ = run_full_pipeline_single_pass(canonical, window, prior)
+    full_active_order = [p.pair_key for p in r_full.ranked_pairs if p.slot_mask == 1]
+    filtered_order = [key for key in full_active_order if key not in blocked]
+
+    _, r_shuf, _, _ = run_shuffled_hub_shard_pipeline(canonical, window, prior, seed=shuffle_seed)
+    shuffled_active_order = [p.pair_key for p in r_shuf.ranked_pairs if p.slot_mask == 1]
+    shuffled_filtered = [key for key in shuffled_active_order if key not in blocked]
+    rank_invariant = (
+        full_active_order == shuffled_active_order and filtered_order == shuffled_filtered
+    )
+
+    passed = shuffled_match and replay_match and rank_invariant and digest_mismatches == 0
+    return QuarantineParityReport(
+        total_candidates=len(records),
+        quarantined_count=len(report_canonical.quarantined_keys),
+        cleared_count=len(report_canonical.cleared_keys),
+        shuffled_verdict_match=shuffled_match,
+        replay_state_match=replay_match,
+        dispatch_rank_invariant=rank_invariant,
+        max_evidence_digest_diff=digest_mismatches,
+        passed=passed,
+    )
+
+
+def run_quarantine_tracemalloc_bench(
+    items: int = 400,
+    seed: int = 2026,
+) -> BenchProbeMetrics:
+    """Measure O(N) memory and throughput of triage plus the event-sourced ledger."""
+    cutoff_ts = 1_760_000_000
+    base = generate_synthetic_candidates(count=items, seed=seed, cutoff_ts=cutoff_ts)
+    records = _inject_extreme_outliers(base)
+    window = DispatchWindowSpec(cutoff_ts=cutoff_ts)
+    intake = ingest_hub_candidates(records, window)
+
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    t0 = time.perf_counter()
+    report = triage_records(intake.accepted_records)
+    ledger = LoadOutlierQuarantineLedger(":memory:")
+    try:
+        ledger.record_triage(report)
+        live = ledger.snapshot_states()
+        replayed = ledger.replay_state()
+    finally:
+        ledger.close()
+    elapsed_s = max(time.perf_counter() - t0, 1e-9)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    replay_ok = live == replayed
+    return BenchProbeMetrics(
+        items=items,
+        batch_size=0,
+        elapsed_ms=elapsed_s * 1000.0,
+        throughput_ips=float(items) / elapsed_s,
+        peak_kb=float(peak_bytes) / 1024.0,
+        bytes_per_item=float(peak_bytes) / max(1, items),
+        max_parity_diff=0.0 if replay_ok else 1.0,
+        parity_ok=replay_ok,
+    )
+

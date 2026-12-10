@@ -80,3 +80,30 @@ class FaultReplayOutcome:
             "scenario_results": dict(self.scenario_results),
             "details": dict(self.details),
         }
+
+
+@dataclass(frozen=True)
+class QuarantineParityReport:
+    """Order-invariance and bounded-memory report for the outlier quarantine stage."""
+
+    total_candidates: int
+    quarantined_count: int
+    cleared_count: int
+    shuffled_verdict_match: bool
+    replay_state_match: bool
+    dispatch_rank_invariant: bool
+    max_evidence_digest_diff: int
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_candidates": self.total_candidates,
+            "quarantined_count": self.quarantined_count,
+            "cleared_count": self.cleared_count,
+            "shuffled_verdict_match": self.shuffled_verdict_match,
+            "replay_state_match": self.replay_state_match,
+            "dispatch_rank_invariant": self.dispatch_rank_invariant,
+            "max_evidence_digest_diff": self.max_evidence_digest_diff,
+            "passed": self.passed,
+        }
+

@@ -10,5 +10,11 @@
   "spoilage_excursion_limit_c": 4.5,
   "hub_mad_z_cap": 3.5,
   "missing_sentinel": -999.0,
-  "parity_abs_tolerance": 1e-12
+  "parity_abs_tolerance": 1e-12,
+  "outlier_robust_z_cap": 3.5,
+  "outlier_hard_reading_ratio": 3.0,
+  "outlier_min_lane_sample": 4,
+  "outlier_mad_scale_floor": 1e-6,
+  "outlier_hard_ceiling_kg": 60000.0,
+  "outlier_hard_ceiling_km": 20000.0
 }
